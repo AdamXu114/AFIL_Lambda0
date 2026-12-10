@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import argparse
-import random
+from dataclasses import asdict
+import hashlib
 import json
 import logging
 import os
+import random
 import threading
+import time
 import traceback
 from base64 import b64decode, b64encode
 from contextlib import nullcontext
@@ -25,6 +28,7 @@ from PIL import Image
 from lambda0.data.normalization import DatasetNormalizer
 from lambda0.inference.rtc import RtcSessionStore
 from lambda0.models import Lambda0, Lambda0Processor
+from lambda0.models.failure_guidance import GuidanceConfig
 from lambda0.models.state_conditioning import (
     DEFAULT_STATE_DISCRETE_BINS,
     DISCRETE_VLM,
@@ -201,6 +205,17 @@ def derive_inference_seed(
     return random.Random(f"{base_seed}\0{session_id}\0{step_index}").randrange(1 << 63)
 
 
+def guidance_block_mask(spec, blocks, num_actions, action_dim, device):
+    selected = [block for block in spec.blocks if block.name in blocks]
+    unknown = set(blocks) - {block.name for block in selected}
+    if unknown:
+        raise ValueError(f"Unknown guidance blocks for {spec.name}: {sorted(unknown)}")
+    mask = torch.zeros(1, num_actions, action_dim, dtype=torch.bool, device=device)
+    for block in selected:
+        mask[:, :, block.start:block.end] = True
+    return mask
+
+
 def build_app(
     model,
     processor,
@@ -214,6 +229,10 @@ def build_app(
     inference_seed: int | None = None,
     inference_steps: int = 10,
     model_path: str | None = None,
+    afil_delta_path: str | None = None,
+    guidance: GuidanceConfig | None = None,
+    guidance_log: Path | None = None,
+    guidance_blocks: tuple[str, ...] = (),
 ) -> FastAPI:
     if inference_seed is not None and inference_seed < 0:
         raise ValueError("inference_seed must be non-negative.")
@@ -221,7 +240,15 @@ def build_app(
         raise ValueError("inference_steps must be positive.")
     app = FastAPI()
     policy = model
+    guidance = guidance or GuidanceConfig()
+    if guidance.active and not callable(getattr(policy, "generate_actions_afil", None)):
+        raise ValueError("Active guidance requires an AFIL model with a loaded delta.")
+    if guidance_blocks and not guidance.active:
+        raise ValueError("Guidance blocks require active AFIL guidance.")
     validate_default_ids(policy, default_embodiment_id, default_action_space_id)
+    if guidance_blocks and default_action_space_id is not None:
+        guidance_block_mask(policy.action_space.specs[default_action_space_id], guidance_blocks,
+                            policy.num_actions, policy.max_action_dim, device)
     state_conditioning_mode, state_discrete_bins = validate_state_conditioning(
         getattr(
             policy.config,
@@ -312,10 +339,14 @@ def build_app(
             "inference_seed": inference_seed,
             "inference_steps": inference_steps,
             "model_path": model_path,
+            "afil_delta_path": afil_delta_path,
+            "guidance": asdict(guidance),
+            "guidance_blocks": guidance_blocks,
         }
 
     @app.post("/act")
     def act(payload: dict[str, Any]):
+        started = time.perf_counter()
         try:
             (
                 images,
@@ -476,17 +507,42 @@ def build_app(
                     generation_kwargs["generator"] = torch.Generator(
                         device=device
                     ).manual_seed(request_seed)
-                action = policy.generate_actions(
-                    **inputs,
-                    steps=inference_steps,
-                    **generation_kwargs,
-                )
+                if device.type != "cuda" and vlm_dtype in (torch.float16, torch.bfloat16):
+                    inputs = {key: value.to(vlm_dtype) if value.is_floating_point() else value
+                              for key, value in inputs.items()}
+                diagnostics = []
+                if guidance.active:
+                    if guidance_blocks:
+                        generation_kwargs["guidance_valid_mask"] = guidance_block_mask(
+                            spec, guidance_blocks, policy.num_actions, policy.max_action_dim, device,
+                        )
+                    result = policy.generate_actions_afil(
+                        **inputs, steps=inference_steps, guidance=guidance, **generation_kwargs,
+                    )
+                    if guidance.return_diagnostics:
+                        action, metrics = result
+                        diagnostics = [{key: value.tolist() if torch.is_tensor(value) else value
+                                        for key, value in step.items()} for step in metrics]
+                    else:
+                        action = result
+                else:
+                    action = policy.generate_actions(**inputs, steps=inference_steps, **generation_kwargs)
                 normalized_action_array = action[0].float().cpu().numpy()
+                if guidance_log is not None:
+                    history = payload.get("history")
+                    history = history if isinstance(history, dict) else {}
+                    with guidance_log.open("a", encoding="utf-8") as log:
+                        log.write(json.dumps({
+                            "session_id": history.get("session_id"), "step_index": history.get("step_index"),
+                            "seed": request_seed, "latency_s": time.perf_counter() - started,
+                            "mode": guidance.mode, "diagnostics": diagnostics,
+                        }, allow_nan=False) + "\n")
                 if rtc_store is not None:
                     rtc_store.commit(rtc_context, normalized_action_array)
             action_array = normalized_action_array
             if normalization_space_id == space_value:
                 action_array = normalizer.denormalize_action(action_array)
+            diagnostic_fields = {"guidance_diagnostics": diagnostics} if guidance.return_diagnostics else {}
             if is_simple:
                 return JSONResponse(
                     {
@@ -495,12 +551,14 @@ def build_app(
                         "traj_image": encode_numpy_envelope(
                             np.zeros((1, 1, 3), dtype=np.uint8)
                         ),
+                        **diagnostic_fields,
                     }
                 )
             return JSONResponse(
                 {
                     "action": action_array.tolist(),
                     "action_space_id": int(action_space_id.item()),
+                    **diagnostic_fields,
                 }
             )
         except Exception:
@@ -525,6 +583,13 @@ def main(argv=None) -> None:
     parser.add_argument("--default-embodiment-id", type=int)
     parser.add_argument("--default-action-space-id", type=int)
     parser.add_argument("--normalization", dest="normalization_path", type=Path)
+    parser.add_argument("--afil-delta", type=Path, help="Failure Expert delta matching --model")
+    parser.add_argument("--guidance", choices=("disabled", "fixed_subtraction", "adaptive_subtraction", "contrastive"),
+                        default="disabled")
+    parser.add_argument("--guidance-alpha", type=float)
+    parser.add_argument("--guidance-lambda", dest="guidance_lambda", type=float)
+    parser.add_argument("--guidance-diagnostics", action="store_true")
+    parser.add_argument("--guidance-block", action="append", default=[], help="Limit guidance to a named action block; repeat as needed")
     parser.add_argument(
         "--rtc-training-max-delay",
         type=int,
@@ -561,6 +626,20 @@ def main(argv=None) -> None:
         parser.error("--inference_steps must be positive.")
     if args.normalization_path is None:
         parser.error("Release inference requires checkpoint-bound --normalization_path.")
+    adaptive = args.guidance == "adaptive_subtraction"
+    fixed = args.guidance in {"fixed_subtraction", "contrastive"}
+    if adaptive != (args.guidance_alpha is not None) or fixed != (args.guidance_lambda is not None):
+        parser.error("Use --guidance-alpha for adaptive_subtraction or --guidance-lambda for fixed/contrastive guidance.")
+    if args.guidance != "disabled" and (args.afil_delta is None or (args.guidance_alpha or args.guidance_lambda or 0) <= 0):
+        parser.error("Active guidance requires --afil-delta and a positive guidance scale.")
+    try:
+        guidance = GuidanceConfig(mode=args.guidance, alpha=args.guidance_alpha or 0.0,
+                                  fixed_lambda=args.guidance_lambda or 0.0,
+                                  return_diagnostics=args.guidance_diagnostics)
+    except (TypeError, ValueError) as exc:
+        parser.error(str(exc))
+    if args.guidance_block and not guidance.active:
+        parser.error("--guidance-block requires active guidance.")
     checkpoint = Path(args.model_path)
     bundle = (checkpoint.parent if checkpoint.name == "ema" else checkpoint) / "data_bundle"
     manifest = json.loads((bundle / "manifest.json").read_text())
@@ -568,6 +647,11 @@ def main(argv=None) -> None:
     identity = statistics.get("dataset_name")
     if identity not in manifest["datasets"]:
         parser.error("Normalization dataset is not listed in this checkpoint.")
+    expected_stats = bundle / "stats" / f"{identity}.json"
+    if args.afil_delta is not None and (
+        not expected_stats.is_file() or args.normalization_path.read_bytes() != expected_stats.read_bytes()
+    ):
+        parser.error("AFIL requires the exact normalization statistics from the base checkpoint.")
     if args.device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
@@ -577,11 +661,15 @@ def main(argv=None) -> None:
     processor = Lambda0Processor.from_pretrained(
         args.processor_path or args.model_path
     )
-    model = Lambda0.from_pretrained(
-        args.model_path,
-        dtype=resolve_dtype(args.dtype, device),
-        low_cpu_mem_usage=True,
-    )
+    dtype = resolve_dtype(args.dtype, device)
+    delta_path = None
+    if args.afil_delta is None:
+        model = Lambda0.from_pretrained(args.model_path, dtype=dtype, low_cpu_mem_usage=True)
+    else:
+        from lambda0.models.afil_checkpoint import load_delta_checkpoint
+
+        delta_path = str(args.afil_delta.resolve(strict=True))
+        model = load_delta_checkpoint(delta_path, base_checkpoint=checkpoint, dtype=dtype)
     model = model.to(device).eval()
     policy = model
     state_conditioning_mode, state_discrete_bins = validate_state_conditioning(
@@ -608,12 +696,33 @@ def main(argv=None) -> None:
             f"{info_path} already exists; stop the existing server or choose "
             "another output directory."
         )
-    with info_path.open("w", encoding="utf-8") as file:
+    app = build_app(
+        model,
+        processor,
+        device,
+        default_embodiment_id=args.default_embodiment_id,
+        default_action_space_id=args.default_action_space_id,
+        normalizer=normalizer,
+        rtc_training_max_delay=args.rtc_training_max_delay,
+        rtc_allow_extrapolation=args.rtc_allow_extrapolation,
+        inference_seed=args.inference_seed,
+        inference_steps=args.inference_steps,
+        model_path=str(Path(args.model_path).resolve()),
+        afil_delta_path=delta_path,
+        guidance=guidance,
+        guidance_log=output_dir / "guidance.jsonl" if guidance.return_diagnostics else None,
+        guidance_blocks=tuple(args.guidance_block),
+    )
+    with info_path.open("x", encoding="utf-8") as file:
         json.dump(
             {
                 "host": host,
                 "port": args.port,
                 "model_path": args.model_path,
+                "afil_delta_path": delta_path,
+                "guidance": asdict(guidance),
+                "guidance_blocks": args.guidance_block,
+                "normalization_sha256": hashlib.sha256(args.normalization_path.read_bytes()).hexdigest(),
                 "default_embodiment_id": args.default_embodiment_id,
                 "default_action_space_id": args.default_action_space_id,
                 "normalization_path": (
@@ -632,19 +741,6 @@ def main(argv=None) -> None:
             file,
             indent=2,
         )
-    app = build_app(
-        model,
-        processor,
-        device,
-        default_embodiment_id=args.default_embodiment_id,
-        default_action_space_id=args.default_action_space_id,
-        normalizer=normalizer,
-        rtc_training_max_delay=args.rtc_training_max_delay,
-        rtc_allow_extrapolation=args.rtc_allow_extrapolation,
-        inference_seed=args.inference_seed,
-        inference_steps=args.inference_steps,
-        model_path=str(Path(args.model_path).resolve()),
-    )
     uvicorn.run(app, host=host, port=args.port)
 
 

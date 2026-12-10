@@ -2,9 +2,12 @@
 """Verify one CUDA BF16 update and delta reload on a real HUMANO failure window."""
 
 import argparse
+import json
+import os
 from pathlib import Path
 import sys
 import time
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 import torch
@@ -17,6 +20,23 @@ from lambda0.models.afil_checkpoint import DELTA_WEIGHTS, load_delta_checkpoint,
 from lambda0.models.failure_guidance import GuidanceConfig
 from lambda0.models.modeling_afil import AFILLambda0
 from lambda0.training.engine import prepare_inputs
+from lambda0.training.provenance import file_sha256, git_worktree
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def atomic_json(path, value):
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        finally:
+            stream.close()
+        temporary.replace(path)
 
 
 def require(condition, message):
@@ -113,7 +133,6 @@ def train_step(model, inputs, seed, learning_rate):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--humano", type=Path, required=True)
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--metadata", type=Path, required=True, help="Exported Lambda0 train metadata")
     parser.add_argument("--split-manifest", type=Path, required=True)
@@ -123,12 +142,6 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     args = parser.parse_args()
-
-    humano = args.humano.resolve(strict=True)
-    sys.path.append(str(humano / "src"))
-    from humano.rollout.provenance import file_sha256, git_worktree
-    from humano.rollout.schema import read_json
-    from humano.rollout.writer import atomic_json
 
     require(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "CUDA BF16 is required.")
     require(args.segment >= 0 and 0 < args.learning_rate < 1, "Invalid segment or learning rate.")
@@ -164,8 +177,7 @@ def main():
         "segment": args.segment, "frame": args.frame, "learning_horizon": 50,
         "normalization_sha256": file_sha256(normalization),
         "gpu": torch.cuda.get_device_name(), "torch": torch.__version__,
-        "repositories": {"AFIL_Lambda0": git_worktree(Path(__file__).resolve().parents[1]),
-                         "HUMANO": git_worktree(humano)},
+        "repositories": {"AFIL_Lambda0": git_worktree(Path(__file__).resolve().parents[1])},
     })
 
     torch.manual_seed(args.seed)

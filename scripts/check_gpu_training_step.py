@@ -4,10 +4,10 @@ Runs the exact training path (InfiniteDataReader -> HeterogeneousActionCollator 
 Lambda0Processor -> AFILLambda0.forward_failure) on a LeRobot export produced by
 HUMANO's ``export_rollouts_lerobot.py``.
 
-The exported metadata names ``humano.rollout.lambda0_dataset:RolloutHumanoEpisodeHandler``,
-so this process needs the HUMANO source tree on PYTHONPATH:
+The exported metadata may name ``humano.rollout.lambda0_dataset:RolloutHumanoEpisodeHandler``.
+The handler registry resolves that legacy identifier to AFIL's vendored implementation,
+so the HUMANO source tree does not need to be on PYTHONPATH:
 
-    PYTHONPATH=/home/xjf/workspace/bysj/HUMANO/src \
     ./scripts/afil_python.sh scripts/check_gpu_training_step.py \
         --metas <export>/lambda0/train \
         --checkpoint checkpoints/lambda0-humano100-100k \

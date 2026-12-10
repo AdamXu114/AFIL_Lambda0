@@ -1045,7 +1045,12 @@ def save_training_checkpoint(
     accelerator.wait_for_everyone()
     if accelerator.is_main_process:
         online_model = accelerator.unwrap_model(model)
-        online_model.save_pretrained(temporary_dir, safe_serialization=True)
+        if getattr(args, "afil_failure_only", False):
+            from lambda0.models.afil_checkpoint import save_delta_checkpoint
+
+            save_delta_checkpoint(online_model, temporary_dir / "delta", dtype=torch.bfloat16)
+        else:
+            online_model.save_pretrained(temporary_dir, safe_serialization=True)
         processor.save_pretrained(temporary_dir)
         if args.release_data_manifest:
             bundle = Path(args.release_data_manifest).parent
@@ -1228,10 +1233,14 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
         )
         for name, metas_path in validation_metas.items()
     }
-    trainable_action_spaces = configure_trainable_action_spaces(
-        model,
-        args.trainable_action_space_ids,
-    )
+    afil_failure_only = getattr(args, "afil_failure_only", False)
+    if afil_failure_only:
+        trainable = {name for name, param in model.named_parameters() if param.requires_grad}
+        if not trainable or any(not name.startswith("failure_action_expert.") for name in trainable):
+            raise ValueError("AFIL post-training requires only the Failure Expert to be trainable.")
+        trainable_action_spaces = ()
+    else:
+        trainable_action_spaces = configure_trainable_action_spaces(model, args.trainable_action_space_ids)
     logger.info("Trainable action-space heads: %s", trainable_action_spaces)
     if getattr(args, "freeze_vlm", False):
         model.freeze_vlm_backbone()
@@ -1560,6 +1569,8 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
                     if "loss" in loss_dict
                     else sum(loss_dict.values())
                 )
+                if afil_failure_only and not bool(loss.isfinite()):
+                    raise FloatingPointError("Non-finite Failure Expert loss.")
                 accelerator.backward(loss / accumulation_steps)
             for name, value in loss_dict.items():
                 if name not in training_metric_name_set:
@@ -1609,7 +1620,9 @@ def run_training(args, model, processor, tracker_name="Lambda0") -> None:
             step_started,
         )
         if args.max_grad_norm:
-            accelerator.clip_grad_norm_(model.parameters(), args.max_grad_norm)
+            grad_norm = accelerator.clip_grad_norm_(model.parameters(), args.max_grad_norm)
+            if afil_failure_only and not bool(grad_norm.isfinite()):
+                raise FloatingPointError("Non-finite Failure Expert gradient norm.")
         optimizer.step()
         if (
             ema_model is not None

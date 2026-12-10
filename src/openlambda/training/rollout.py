@@ -6,7 +6,6 @@ import json
 import math
 import random
 import shutil
-import sys
 from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,13 +14,14 @@ import time
 import numpy as np
 import torch
 
-from lambda0.data.domain_handler.registry import get_handler_cls
+from lambda0.data.domain_handler.registry import get_handler_cls, resolve_handler_reference
 from lambda0.data.heterogeneous_collator import HeterogeneousActionCollator
 from lambda0.models import Lambda0, Lambda0Processor
 from lambda0.models.afil_checkpoint import load_delta_checkpoint, save_delta_checkpoint
 from lambda0.models.modeling_afil import AFILLambda0
 from lambda0.runtime.paths import metadata_paths
 from lambda0.training.engine import prepare_inputs
+from lambda0.training.provenance import git_worktree
 
 
 def check(condition, message):
@@ -72,11 +72,13 @@ def rollout_samples(metas, base, head, dataset_root=None):
         expected = base / "data_bundle/stats" / norm.name
         check(file_hash(norm) == meta["normalization_identity"] == file_hash(expected),
               f"Normalization differs from the base checkpoint: {norm}")
-        handler = get_handler_cls(meta["handler"])(meta, num_views=1)
+        handler_reference = resolve_handler_reference(meta["handler"])
+        handler = get_handler_cls(handler_reference)(meta, num_views=1)
         handler_index = len(handlers)
         handlers.append((handler, meta["embodiment_id"]))
         sources.append({"path": str(path.resolve()), "sha256": file_hash(path),
-                        "normalization_sha256": meta["normalization_identity"]})
+                        "normalization_sha256": meta["normalization_identity"],
+                        "handler": meta["handler"], "resolved_handler": handler_reference})
         for index, row in enumerate(meta["datalist"]):
             check(row["episode_success"] is (head == "success") and row["split"] == "train"
                   and row["source_partition"] == "collection-train", f"Unexpected outcome or split: {row}")
@@ -99,38 +101,117 @@ def save_success(model, processor, base, output):
     return output
 
 
+def train_failure_steps(args, base, output, sources, handlers):
+    from lambda0.training.engine import _write_json_atomic, get_args_parser, resolve_resume_checkpoint, run_training
+
+    check(args.head == "failure", "--steps currently supports --head failure")
+    check(args.steps > 0 and args.gradient_accumulation_steps > 0 and args.num_workers >= 0
+          and args.warmup_steps >= 0 and args.save_interval > 0 and args.noise_samples > 0,
+          "Invalid step-based training settings")
+    check(args.resume != "none" or not output.exists(), "Use a fresh output directory for a new run")
+    resume_checkpoint = resolve_resume_checkpoint(output, args.resume)
+    if args.resume == "auto":
+        check(resume_checkpoint is not None, "No last checkpoint to resume; start in a fresh output directory")
+    model = load_model(base, args.head)
+    model.failure_action_expert.float()
+    processor = Lambda0Processor.from_pretrained(base, local_files_only=True)
+    output.mkdir(parents=True, exist_ok=True)
+    metadata_dir = output / "rollout_metas"
+    metadata_dir.mkdir(exist_ok=True)
+    manifest = {
+        "base_fingerprint": model.base_fingerprint, "datasets": sources, "seed": args.seed,
+        "batch_size": args.batch_size, "gradient_accumulation_steps": args.gradient_accumulation_steps,
+        "num_workers": args.num_workers, "learning_rate": args.learning_rate,
+        "warmup_steps": args.warmup_steps, "noise_samples": args.noise_samples,
+        "cosine": args.cosine, "cosine_total_steps": args.steps if args.cosine else None,
+    }
+    manifest_file = output / "rollout_inputs.json"
+    manifests = [manifest_file] if manifest_file.exists() else []
+    if resume_checkpoint is not None:
+        manifests.append(resume_checkpoint.parent / "rollout_inputs.json")
+        prior_step = json.loads((resume_checkpoint / "state.json").read_text())["global_step"]
+        check(args.steps >= prior_step, f"--steps must be at least the checkpoint step ({prior_step})")
+    for existing in manifests:
+        check(existing.is_file() and json.loads(existing.read_text())["training"] == manifest,
+              f"Resume requires matching base, metadata and sampling/optimizer settings: {existing}")
+    if not manifest_file.exists():
+        segments = [row for handler, _ in handlers for row in handler.meta["datalist"]]
+        _write_json_atomic(manifest_file, {
+            "training": manifest, "repository": git_worktree(Path(__file__).resolve().parents[3]),
+            "outcomes": dict(Counter(row["termination_reason"] for row in segments)),
+            "floor_plans": dict(Counter(row.get("floor_plan") or "unknown" for row in segments)),
+            "complete_windows": sum(max(0, row["length"] - 49) for row in segments),
+        })
+    expected_names = {f"{index}.json" for index in range(len(handlers))}
+    unexpected = {path.name for path in metadata_dir.glob("*.json")} - expected_names
+    check(not unexpected, f"Unexpected cached rollout indices: {sorted(unexpected)}")
+    for index, (handler, _) in enumerate(handlers):
+        metadata = handler.meta
+        target = metadata_dir / f"{index}.json"
+        if target.exists():
+            check(json.loads(target.read_text()) == metadata, f"Resolved metadata changed: {target}")
+        else:
+            _write_json_atomic(target, metadata)
+    settings = get_args_parser().parse_args([
+        "--models", str(base), "--train_metas_path", str(metadata_dir), "--output_dir", str(output),
+    ])
+    settings.afil_failure_only = True
+    settings.iters = args.steps
+    settings.batch_size = args.batch_size
+    settings.gradient_accumulation_steps = args.gradient_accumulation_steps
+    settings.num_workers = args.num_workers
+    settings.seed = args.seed
+    settings.learning_rate = args.learning_rate
+    settings.new_module_warmup_steps = args.warmup_steps
+    settings.use_cosine_decay = args.cosine
+    settings.log_interval = min(20, args.steps)
+    settings.save_interval = args.save_interval
+    settings.action_expert_noise_samples = args.noise_samples
+    settings.ema_decay = 0.0
+    settings.resume_from_checkpoint = args.resume
+    settings.num_actions = model.num_actions
+    settings.state_conditioning_mode = model.config.state_conditioning_mode
+    settings.state_discrete_bins = model.config.state_discrete_bins
+    settings.use_proprio = model.use_proprio
+    run_training(settings, model, processor, tracker_name="AFIL-Failure")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--head", required=True, choices=("failure", "success"))
-    parser.add_argument("--humano", type=Path,
-                        help="Optional HUMANO checkout to record its Git provenance")
     parser.add_argument("--metas", required=True, type=Path)
     parser.add_argument("--dataset-root", type=Path,
                         help="Relocated LeRobot directory containing data, videos and meta/normalization")
     parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
-    parser.add_argument("--epochs", type=int, default=1, help="One complete window per segment per epoch")
+    duration = parser.add_mutually_exclusive_group()
+    duration.add_argument("--epochs", type=int, default=1, help="One complete window per segment per epoch")
+    duration.add_argument("--steps", type=int, help="Native Lambda0 optimizer steps with IID sampling")
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=1)
+    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--warmup-steps", type=int, default=0)
+    parser.add_argument("--cosine", action="store_true")
+    parser.add_argument("--save-interval", type=int, default=500)
+    parser.add_argument("--noise-samples", type=int, default=4)
+    parser.add_argument("--resume", default="none", help="Step-based mode: none, auto, or checkpoint path")
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--learning-rate", type=float, default=1e-5)
     args = parser.parse_args(argv)
+    if args.steps is None and args.resume != "none":
+        parser.error("--resume requires --steps")
     check(args.epochs > 0 and args.batch_size > 0 and args.seed >= 0 and
           math.isfinite(args.learning_rate) and args.learning_rate > 0, "Invalid training settings")
     check(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "CUDA BF16 is required")
     base = args.checkpoint.resolve(strict=True)
     output = args.output_dir.resolve()
     check(not output.is_relative_to(base), "Choose an output outside the base checkpoint")
-    humano_provenance = None
-    if args.humano is not None:
-        humano = args.humano.resolve(strict=True)
-        sys.path.append(str(humano / "src"))
-        from humano.rollout.provenance import git_worktree
-        humano_provenance = git_worktree(humano)
-
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
     dataset_root = args.dataset_root.resolve(strict=True) if args.dataset_root is not None else None
     sources, handlers, samples = rollout_samples(args.metas, base, args.head, dataset_root)
+    if args.steps is not None:
+        return train_failure_steps(args, base, output, sources, handlers)
     args.output_dir.mkdir(parents=True, exist_ok=False)
     (output / "inputs.json").write_text(json.dumps({
         "head": args.head, "base_checkpoint": str(base), "datasets": sources,
@@ -138,8 +219,7 @@ def main(argv=None):
         "epochs": args.epochs, "batch_size": args.batch_size, "seed": args.seed,
         "learning_rate": args.learning_rate, "precision": "BF16 autocast, FP32 expert and AdamW state, BF16 export",
         "gpu": torch.cuda.get_device_name(), "torch": torch.__version__,
-        "repositories": {"HUMANO": humano_provenance,
-                         "AFIL_Lambda0": git_worktree(Path(__file__).resolve().parents[3])},
+        "repositories": {"AFIL_Lambda0": git_worktree(Path(__file__).resolve().parents[3])},
     }, indent=2) + "\n")
 
     device = torch.device("cuda:0")

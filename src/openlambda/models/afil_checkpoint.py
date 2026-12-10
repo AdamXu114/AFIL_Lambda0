@@ -123,7 +123,7 @@ def _expert_config(base_config):
     }
 
 
-def save_delta_checkpoint(model, path) -> Path:
+def save_delta_checkpoint(model, path, *, dtype=None) -> Path:
     """Atomically publish a new directory with only failure-expert parameters."""
     base = model.base_checkpoint_path
     if base is None or model.base_fingerprint is None or model.base_config_snapshot is None:
@@ -146,7 +146,10 @@ def save_delta_checkpoint(model, path) -> Path:
     with TemporaryDirectory(prefix=".afil-delta-", dir=output.parent) as staging:
         directory = Path(staging) / "delta"
         directory.mkdir()
-        weights = {key: value.detach().cpu().contiguous() for key, value in failure.state_dict().items()}
+        weights = {
+            key: value.detach().to(device="cpu", dtype=dtype if value.is_floating_point() else None).contiguous()
+            for key, value in failure.state_dict().items()
+        }
         save_file(weights, directory / DELTA_WEIGHTS)
         manifest["weights_sha256"] = _sha256(directory / DELTA_WEIGHTS)
         _write_json(directory / "afil_config.json", asdict(model.afil_config))

@@ -7,6 +7,41 @@ import numpy as np
 
 
 class HumanoSupportTests(unittest.TestCase):
+    def test_legacy_rollout_handler_resolves_to_vendored_afil_module(self):
+        from lambda0.data.domain_handler.registry import get_handler_cls, resolve_handler_reference
+
+        reference = "humano.rollout.lambda0_dataset:RolloutHumanoEpisodeHandler"
+        resolved = resolve_handler_reference(reference)
+        self.assertEqual(
+            resolved,
+            "lambda0.data.domain_handler.rollout_humano:RolloutHumanoEpisodeHandler",
+        )
+        handler_cls = get_handler_cls(reference)
+        self.assertEqual(handler_cls.__name__, "RolloutHumanoEpisodeHandler")
+        self.assertEqual(handler_cls.__module__, "lambda0.data.domain_handler.rollout_humano")
+
+    def test_rollout_handler_pads_invalid_tail_steps(self):
+        import torch
+        from lambda0.data.domain_handler.rollout_humano import RolloutHumanoEpisodeHandler
+        from lambda0.models.action_specs import get_action_space_spec
+
+        handler = RolloutHumanoEpisodeHandler.__new__(RolloutHumanoEpisodeHandler)
+        handler.spec = get_action_space_spec("robot_sonic_dex3")
+        handler.num_views = 1
+        handler.normalizer = None
+        sample = handler._build_sample(
+            index=1,
+            frame=np.zeros((4, 4, 3), dtype=np.uint8),
+            state=np.zeros((3, 46), dtype=np.float32),
+            action=np.zeros((3, 78), dtype=np.float32),
+            instruction="pick up the plate",
+            num_actions=50,
+            image_aug=lambda _image: torch.zeros((3, 4, 4)),
+        )
+        self.assertEqual(sample["action"].shape, (50, 78))
+        self.assertTrue(sample["action_valid_mask"][:2].all())
+        self.assertFalse(sample["action_valid_mask"][2:].any())
+
     def test_robot_sonic_dex3_action_spec(self):
         from lambda0.models.action_specs import ROBOT_SONIC_DEX3, get_action_space_spec
 

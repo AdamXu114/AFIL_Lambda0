@@ -14,7 +14,9 @@ cd /home/xjf/workspace/bysj/AFIL_Lambda0
 
 ## HUMANO rollout 短训
 
-`./scripts/afil_python.sh -m lambda0 train-rollout --help` 提供从同一个基础 Lambda0 独立训练两个动作头的入口。`--humano` 是可选项：不传也能训练；只有想在 `inputs.json` 记录 HUMANO 仓库版本时才传入其路径。`--metas` 指向单个 `lambda0/failure_train` 或 `lambda0/success_train` 目录，并分别选择 `--head failure` 或 `--head success`。两个运行都用 `--checkpoint` 指向基础 checkpoint，并各自指定新的 `--output-dir`。
+失败头的多步后训练使用 `train-rollout --steps`，沿用 Lambda0 的原生训练循环。服务器命令见 [训练手册](docs/server_rollout_training.md)，基线、加载 delta 关闭引导、开启引导及分动作块推理见 [推理与配对评估](docs/phase4_guided_inference.md)。
+
+`./scripts/afil_python.sh -m lambda0 train-rollout --help` 提供从同一个基础 Lambda0 独立训练两个动作头的入口。训练入口会把历史元数据中的 HUMANO handler 标识映射到 AFIL 仓库内置的兼容实现，因此服务器无需 clone HUMANO。`--metas` 指向单个 `lambda0/failure_train` 或 `lambda0/success_train` 目录，并分别选择 `--head failure` 或 `--head success`。两个运行都用 `--checkpoint` 指向基础 checkpoint，并各自指定新的 `--output-dir`。
 
 每轮从每个导出连续段随机采一个完整的 50 步窗口。两路都保留基础归一化，只更新选定的 expert。失败头发布 AFIL delta，成功头发布可用 Lambda0 原生推理入口读取的完整 checkpoint。脚本校验冻结权重、完整重载和训练覆盖，输出 `inputs.json`、`steps.jsonl` 和 `result.json`。
 

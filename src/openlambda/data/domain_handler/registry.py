@@ -8,8 +8,22 @@ import inspect
 from .base import DomainHandler
 
 
+_HANDLER_ALIASES = {
+    "humano.rollout.lambda0_dataset:RolloutHumanoEpisodeHandler":
+        "lambda0.data.domain_handler.rollout_humano:RolloutHumanoEpisodeHandler",
+}
+
+
+def resolve_handler_reference(reference: str) -> str:
+    """Map known external metadata handler names to vendored implementations."""
+    if not isinstance(reference, str):
+        return reference
+    return _HANDLER_ALIASES.get(reference, reference)
+
+
 def get_handler_cls(reference: str) -> type[DomainHandler]:
     """Resolve a `package.module:ClassName` adapter reference."""
+    reference = resolve_handler_reference(reference)
     if not isinstance(reference, str) or reference.count(":") != 1:
         raise ValueError(
             "Dataset handler must use the form 'package.module:ClassName'."
@@ -31,4 +45,4 @@ def get_handler_cls(reference: str) -> type[DomainHandler]:
     return handler_cls
 
 
-__all__ = ["get_handler_cls"]
+__all__ = ["get_handler_cls", "resolve_handler_reference"]
