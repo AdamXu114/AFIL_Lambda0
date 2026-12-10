@@ -102,7 +102,8 @@ def save_success(model, processor, base, output):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--head", required=True, choices=("failure", "success"))
-    parser.add_argument("--humano", required=True, type=Path)
+    parser.add_argument("--humano", type=Path,
+                        help="Optional HUMANO checkout to record its Git provenance")
     parser.add_argument("--metas", required=True, type=Path)
     parser.add_argument("--dataset-root", type=Path,
                         help="Relocated LeRobot directory containing data, videos and meta/normalization")
@@ -119,9 +120,12 @@ def main(argv=None):
     base = args.checkpoint.resolve(strict=True)
     output = args.output_dir.resolve()
     check(not output.is_relative_to(base), "Choose an output outside the base checkpoint")
-    humano = args.humano.resolve(strict=True)
-    sys.path.append(str(humano / "src"))
-    from humano.rollout.provenance import git_worktree
+    humano_provenance = None
+    if args.humano is not None:
+        humano = args.humano.resolve(strict=True)
+        sys.path.append(str(humano / "src"))
+        from humano.rollout.provenance import git_worktree
+        humano_provenance = git_worktree(humano)
 
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
@@ -134,7 +138,7 @@ def main(argv=None):
         "epochs": args.epochs, "batch_size": args.batch_size, "seed": args.seed,
         "learning_rate": args.learning_rate, "precision": "BF16 autocast, FP32 expert and AdamW state, BF16 export",
         "gpu": torch.cuda.get_device_name(), "torch": torch.__version__,
-        "repositories": {"HUMANO": git_worktree(humano),
+        "repositories": {"HUMANO": humano_provenance,
                          "AFIL_Lambda0": git_worktree(Path(__file__).resolve().parents[3])},
     }, indent=2) + "\n")
 

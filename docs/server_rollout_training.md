@@ -1,6 +1,6 @@
 # Table Plate Pick 服务器安装与训练
 
-本手册用于在 Linux NVIDIA GPU 服务器上，从已发布的 AFIL 和 HUMANO Git 版本安装环境并训练两个独立动作头。已有 rollout 导出包含 58 条真实超时轨迹和 200 条成功轨迹。首轮验收在 RTX 3090 上各跑一轮，每条轨迹抽取一个完整的 50 步窗口，batch size 为 2，分别得到 29 和 100 个 optimizer step。
+本手册用于在 Linux NVIDIA GPU 服务器上，从已发布的 AFIL/Lambda0 Git 版本和已导出的 LeRobot 数据训练两个独立动作头。训练不需要在服务器 clone HUMANO 仓库；数据 handler 已由 AFIL/Lambda0 环境提供。已有 rollout 导出包含 58 条真实超时轨迹和 200 条成功轨迹。首轮验收在 RTX 3090 上各跑一轮，每条轨迹抽取一个完整的 50 步窗口，batch size 为 2，分别得到 29 和 100 个 optimizer step。
 
 ## 1. 准备可 clone 的源码版本
 
@@ -8,28 +8,22 @@
 
 发布前可用 `git status --short` 核对待提交文件。除了本手册与 `scripts/install_rollout.sh`，AFIL 版本需包含 `scripts/afil_python.sh`、`scripts/run_phase2_tests.sh`、`tests/test_phase2.py`、`configs/afil_default.json`、`src/openlambda/__main__.py`、`src/openlambda/training/rollout.py`，以及 `src/openlambda/models/` 下的 AFIL 模型、配置、checkpoint、guidance 和基础模型改动。发布源码时无需提交模型权重、数据集、环境或 `runs/`。
 
-HUMANO 用于导入 rollout handler 和记录版本信息。训练需要包含 `src/humano/rollout/lambda0_dataset.py`、`src/humano/rollout/provenance.py` 的 HUMANO 版本。本机 HUMANO 提交 `bfa50cd` 已包含它们，使用前确认该提交已推送到你有权访问的仓库。训练阶段无需安装 Isaac Sim、MuJoCo 或 HUMANO 的仿真虚拟环境。
+训练所需的数据 handler 在 Lambda0 环境中；HUMANO 仓库不是训练依赖。若希望在输出的 `inputs.json` 中额外记录 HUMANO 的 Git 版本，可选地 clone HUMANO 并给训练命令传入 `--humano`。训练阶段无需安装 Isaac Sim、MuJoCo 或 HUMANO 的仿真虚拟环境。
 
-在服务器设置下面四个变量，再执行 clone。把版本填成已经推送的分支、tag 或提交 SHA。工作目录示例是 `~/work/afil-humano`。
+在服务器设置 AFIL 的仓库地址和版本，再执行 clone。把版本填成已经推送的分支、tag 或提交 SHA。工作目录示例是 `~/work/afil-humano`。
 
 ```bash
 set -euo pipefail
 WORKSPACE="$HOME/work/afil-humano"
 AFIL_REPO='<你的 AFIL Git URL>'
 AFIL_REF='<已推送的 AFIL 分支或提交 SHA>'
-HUMANO_REPO='<含 rollout handler 的 HUMANO Git URL>'
-HUMANO_REF='<已推送的 HUMANO 分支或提交 SHA>'
 
 mkdir -p "$WORKSPACE"
 git clone "$AFIL_REPO" "$WORKSPACE/AFIL_Lambda0"
 git -C "$WORKSPACE/AFIL_Lambda0" checkout "$AFIL_REF"
-git clone "$HUMANO_REPO" "$WORKSPACE/HUMANO"
-git -C "$WORKSPACE/HUMANO" checkout "$HUMANO_REF"
 
 test -f "$WORKSPACE/AFIL_Lambda0/scripts/install_rollout.sh"
 test -f "$WORKSPACE/AFIL_Lambda0/src/openlambda/training/rollout.py"
-test -f "$WORKSPACE/HUMANO/src/humano/rollout/lambda0_dataset.py"
-test -f "$WORKSPACE/HUMANO/src/humano/rollout/provenance.py"
 ```
 
 ## 2. 一键安装 Python 环境
@@ -49,16 +43,16 @@ bash scripts/install_rollout.sh
 
 ```text
 ~/work/afil-humano/
-├── AFIL_Lambda0/
-│   ├── .venv-lambda0/
-│   └── checkpoints/lambda0-humano100-100k/
-│       ├── model.safetensors
-│       ├── config.json
-│       ├── processor_config.json
-│       └── data_bundle/stats/...
-├── HUMANO/
-│   └── src/humano/rollout/...
-└── datasets/table-plate-pick/lerobot-200/
+└── AFIL_Lambda0/
+    └── .venv-lambda0/
+
+~/data0/AFIL_Lambda0/
+├── checkpoints/lambda0-humano100-100k/
+│   ├── model.safetensors
+│   ├── config.json
+│   ├── processor_config.json
+│   └── data_bundle/stats/...
+└── data/lerobot-200/
     ├── data/
     ├── videos/
     ├── meta/normalization/
@@ -67,21 +61,21 @@ bash scripts/install_rollout.sh
         └── success_train/
 ```
 
-复制完整 checkpoint 目录，包括 tokenizer、processor 和 `data_bundle`。复制完整 `lerobot-200` 目录，两个训练索引共用其中的 Parquet 和视频。私有存储或上传工具也可以替代下面的 rsync。以下传输命令在当前有产物的机器执行，将 `<user@server>` 替换为 SSH 地址。如果服务器工作区不在上述路径，同时修改 rsync 目标和后续变量。
+复制完整 checkpoint 目录，包括 tokenizer、processor 和 `data_bundle`。复制完整 `lerobot-200` 目录，两个训练索引共用其中的 Parquet 和视频。私有存储或上传工具也可以替代下面的 rsync。以下传输命令在当前有产物的机器执行，将 `<user@server>` 替换为 SSH 地址；checkpoint 和数据集分别放在 `~/data0/AFIL_Lambda0/checkpoints/lambda0-humano100-100k/` 与 `~/data0/AFIL_Lambda0/data/lerobot-200/`，训练命令也指向这两个位置。
 
 ```bash
 SERVER='<user@server>'
 LOCAL_WORKSPACE=/home/xjf/workspace/bysj
 
-ssh "$SERVER" 'mkdir -p ~/work/afil-humano/AFIL_Lambda0/checkpoints/lambda0-humano100-100k ~/work/afil-humano/datasets/table-plate-pick/lerobot-200'
+ssh "$SERVER" 'mkdir -p ~/data0/AFIL_Lambda0/checkpoints/lambda0-humano100-100k ~/data0/AFIL_Lambda0/data/lerobot-200'
 
 rsync -a --partial \
   "$LOCAL_WORKSPACE/AFIL_Lambda0/checkpoints/lambda0-humano100-100k/" \
-  "$SERVER:~/work/afil-humano/AFIL_Lambda0/checkpoints/lambda0-humano100-100k/"
+  "$SERVER:~/data0/AFIL_Lambda0/checkpoints/lambda0-humano100-100k/"
 
 rsync -a --partial \
   "$LOCAL_WORKSPACE/HUMANO/runs/datasets/table-plate-pick-failure-topup-53D0co/lerobot-200/" \
-  "$SERVER:~/work/afil-humano/datasets/table-plate-pick/lerobot-200/"
+  "$SERVER:~/data0/AFIL_Lambda0/data/lerobot-200/"
 ```
 
 训练脚本的 `--dataset-root` 会将数据和归一化路径解析到服务器副本，现有索引文件可以原样复制。它会验证归一化文件的 SHA-256 与索引以及基础 checkpoint 中的统计一致。基础模型约 4.6 GiB，当前数据集约 1.1 GiB，成功头完整 checkpoint 还需约 4.6 GiB。保存期间需要留出额外临时磁盘空间。
@@ -94,9 +88,8 @@ rsync -a --partial \
 set -euo pipefail
 WORKSPACE="$HOME/work/afil-humano"
 AFIL="$WORKSPACE/AFIL_Lambda0"
-HUMANO="$WORKSPACE/HUMANO"
-BASE="$AFIL/checkpoints/lambda0-humano100-100k"
-DATASET="$WORKSPACE/datasets/table-plate-pick/lerobot-200"
+BASE="$HOME/data0/AFIL_Lambda0/checkpoints/lambda0-humano100-100k"
+DATASET="$HOME/data0/AFIL_Lambda0/data/lerobot-200"
 TASK=humano_basic__G1WholebodyTablePlatePickTeleop
 
 cd "$AFIL"
@@ -115,7 +108,6 @@ printf '训练输出 %s\n' "$RUN"
 for head in failure success; do
     scripts/afil_python.sh -m lambda0 train-rollout \
       --head "$head" \
-      --humano "$HUMANO" \
       --checkpoint "$BASE" \
       --dataset-root "$DATASET" \
       --metas "$DATASET/lambda0/${head}_train" \
@@ -127,7 +119,7 @@ done
 cat "$RUN/failure/result.json" "$RUN/success/result.json"
 ```
 
-成功头同样从 `$BASE` 开始训练。训练入口用 `--humano` 自行定位数据 handler，launcher 无需设置 `PYTHONPATH`。如 batch size 2 显存不足，可改为 1 并用新的运行目录重跑。两次训练的索引分别传入，混合索引 `lambda0/train` 不用于这两条训练路径。
+成功头同样从 `$BASE` 开始训练。训练入口使用 Lambda0 环境中的 handler；无需 clone HUMANO 或传入 `--humano`，launcher 也无需设置 `PYTHONPATH`。如需在 `inputs.json` 记录 HUMANO 仓库版本，可选地传入 `--humano /path/to/HUMANO`。如 batch size 2 显存不足，可改为 1 并用新的运行目录重跑。两次训练的索引分别传入，混合索引 `lambda0/train` 不用于这两条训练路径。
 
 ## 5. 检查输出和扩大训练
 
