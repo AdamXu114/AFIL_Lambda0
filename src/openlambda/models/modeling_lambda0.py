@@ -383,6 +383,12 @@ class Lambda0(PreTrainedModel):
         rtc_no_prefix_probability: float = 0.5,
         action_expert_noise_samples: int = 1,
         noise_seed: int | None = None,
+        *,
+        _training_expert: LayerwiseActionExpert | None = None,
+        flow_noise: torch.Tensor | None = None,
+        flow_timestep: torch.Tensor | None = None,
+        rtc_prefix_mask: torch.BoolTensor | None = None,
+        sample_weight: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         encoded = self.forward_vlm(
             input_ids=input_ids,
@@ -444,6 +450,30 @@ class Lambda0(PreTrainedModel):
         else:
             encoded_proprio = torch.zeros_like(proprio)
             encoded_proprio_mask = torch.zeros_like(proprio_valid_mask)
+        if _training_expert is not None:
+            # Intersect user masks with per-space dimensions before encoding or loss.
+            action_valid_mask = action_valid_mask & self.action_space.action_mask(
+                action_space_id, self.num_actions, action.device
+            )
+            action = action.masked_fill(~action_valid_mask, 0.0)
+        if flow_noise is not None:
+            if flow_noise.shape != action.shape:
+                raise ValueError("flow_noise must match padded action [B,T,D].")
+            flow_noise = flow_noise.to(action)
+        if flow_timestep is not None:
+            if flow_timestep.shape == (batch_size,):
+                flow_timestep = flow_timestep[:, None].expand(-1, self.num_actions)
+            if flow_timestep.shape != action.shape[:2]:
+                raise ValueError("flow_timestep must have shape [B] or [B,T].")
+            flow_timestep = flow_timestep.to(action)
+            if not torch.isfinite(flow_timestep).all() or ((flow_timestep < 0) | (flow_timestep > 1)).any():
+                raise ValueError("flow_timestep must be finite and in [0,1].")
+        if rtc_prefix_mask is not None:
+            if rtc_prefix_mask.shape != action.shape[:2] or rtc_prefix_mask.dtype != torch.bool:
+                raise ValueError("rtc_prefix_mask must be boolean [B,T].")
+            rtc_prefix_mask = rtc_prefix_mask.to(action.device) & action_valid_mask.any(-1)
+        if sample_weight is not None and sample_weight.shape != (batch_size,):
+            raise ValueError("sample_weight must have shape [B].")
         generator = None
         if noise_seed is not None:
             generator = torch.Generator(device=action.device)
@@ -462,6 +492,10 @@ class Lambda0(PreTrainedModel):
             action_space_id = repeat_batch(action_space_id)
             embodiment_id = repeat_batch(embodiment_id)
             action_valid_mask = repeat_batch(action_valid_mask)
+            flow_noise = repeat_batch(flow_noise)
+            flow_timestep = repeat_batch(flow_timestep)
+            rtc_prefix_mask = repeat_batch(rtc_prefix_mask)
+            sample_weight = repeat_batch(sample_weight)
             encoded = {
                 "vlm_hidden_states": tuple(
                     repeat_batch(hidden_state)
@@ -477,21 +511,27 @@ class Lambda0(PreTrainedModel):
             }
             batch_size *= action_expert_noise_samples
 
-        # Draw after expansion: every noise replica has independent time/prefix.
+        # Draw after expansion: every default replica has independent time and prefix.
         from .flow_matching import sample_flow_conditions
-        sample_timestep, prefix_mask = sample_flow_conditions(
-            action_valid_mask, int(rtc_max_delay), rtc_no_prefix_probability, generator
-        )
-        sample_timestep = sample_timestep.to(action.dtype)
-
-        timestep = sample_timestep.unsqueeze(1).expand(-1, self.num_actions).clone()
+        if flow_timestep is None or rtc_prefix_mask is None:
+            sample_timestep, prefix_mask = sample_flow_conditions(
+                action_valid_mask, int(rtc_max_delay), rtc_no_prefix_probability, generator
+            )
+            timestep = sample_timestep.to(action.dtype).unsqueeze(1).expand(-1, self.num_actions)
+        if flow_timestep is not None:
+            timestep = flow_timestep
+        if rtc_prefix_mask is not None:
+            prefix_mask = rtc_prefix_mask
         timestep = timestep.masked_fill(prefix_mask, 0.0)
-        noise = torch.randn(
-            action.shape,
-            device=action.device,
-            dtype=action.dtype,
-            generator=generator,
-        )
+        noise = flow_noise
+        if noise is None:
+            noise = torch.randn(
+                action.shape, device=action.device, dtype=action.dtype, generator=generator
+            )
+        if _training_expert is not None:
+            noise = noise.masked_fill(~action_valid_mask | prefix_mask.unsqueeze(-1), 0.0)
+            if not (torch.isfinite(action).all() and torch.isfinite(noise).all()):
+                raise ValueError("Action and Flow Matching noise must be finite on valid elements.")
         noisy_action = noise * timestep.unsqueeze(-1) + action * (
             1 - timestep
         ).unsqueeze(-1)
@@ -503,19 +543,26 @@ class Lambda0(PreTrainedModel):
             action_space_id,
             encoded_proprio_mask,
         )
-        action_hidden = self.action_expert(
+        expert = self.action_expert if _training_expert is None else _training_expert
+        action_hidden = expert(
             embodiment_id=embodiment_id,
             action_tokens=action_tokens,
             action_token_mask=action_valid_mask.any(dim=-1),
             **encoded,
         )
         predicted_action = self.action_space.decode(action_hidden, action_space_id)
+        supervision = action_valid_mask & ~prefix_mask.unsqueeze(-1)
+        target = noise - action if self.config.prediction_type == "velocity" else action
+        if _training_expert is not None:
+            predicted_action = predicted_action.masked_fill(~supervision, 0.0)
+            target = target.masked_fill(~supervision, 0.0)
         return compute_heterogeneous_loss(
             predicted_action,
-            noise - action if self.config.prediction_type == "velocity" else action,
+            target,
             action_space_id,
-            action_valid_mask & ~prefix_mask.unsqueeze(-1),
+            supervision,
             self.action_space.specs,
+            sample_weight=sample_weight,
         )
 
     @torch.no_grad()
@@ -538,6 +585,9 @@ class Lambda0(PreTrainedModel):
         generator: torch.Generator | None = None,
         action_prefix: torch.Tensor | None = None,
         prefix_lengths: torch.LongTensor | None = None,
+        *,
+        _velocity_guidance=None,
+        _guidance_mask: torch.BoolTensor | None = None,
     ) -> torch.Tensor:
         self.eval()
         if int(num_samples) != num_samples or int(num_samples) < 1:
@@ -589,6 +639,10 @@ class Lambda0(PreTrainedModel):
             self.num_actions,
             proprio.device,
         )
+        if _guidance_mask is not None:
+            if _guidance_mask.shape != action_mask.shape or _guidance_mask.dtype != torch.bool:
+                raise ValueError("guidance_valid_mask must be boolean [B,T,max_action_dim].")
+            _guidance_mask = _guidance_mask.to(action.device)
         padded_prefix = torch.zeros_like(action)
         prefix_mask = torch.zeros(
             batch_size,
@@ -658,6 +712,7 @@ class Lambda0(PreTrainedModel):
             action_mask = repeat_batch(action_mask)
             padded_prefix = repeat_batch(padded_prefix)
             prefix_mask = repeat_batch(prefix_mask)
+            _guidance_mask = repeat_batch(_guidance_mask)
             encoded = {
                 "vlm_hidden_states": tuple(
                     repeat_batch(hidden_state)
@@ -672,6 +727,11 @@ class Lambda0(PreTrainedModel):
                 "auxiliary_mask": repeat_batch(encoded["auxiliary_mask"]),
             }
             batch_size *= num_samples
+        action_token_mask = action_mask.any(dim=-1)
+        if _velocity_guidance is not None:
+            guidance_mask = action_mask & ~prefix_mask.unsqueeze(-1)
+            if _guidance_mask is not None:
+                guidance_mask &= _guidance_mask
         initial_noise = torch.randn(
             action.shape,
             dtype=action.dtype,
@@ -709,10 +769,15 @@ class Lambda0(PreTrainedModel):
             action_hidden = self.action_expert(
                 embodiment_id=embodiment_id,
                 action_tokens=action_tokens,
-                action_token_mask=action_mask.any(dim=-1),
+                action_token_mask=action_token_mask,
                 **encoded,
             )
             prediction = self.action_space.decode(action_hidden, action_space_id)
+            if _velocity_guidance is not None:
+                prediction = _velocity_guidance(
+                    prediction, action_tokens, action_token_mask,
+                    action_space_id, embodiment_id, encoded, guidance_mask, step, step / steps,
+                )
             action = action - prediction / steps if self.config.prediction_type == "velocity" else prediction
             action = torch.where(
                 prefix_mask.unsqueeze(-1),

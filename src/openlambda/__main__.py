@@ -7,6 +7,7 @@ import sys
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     commands = {"prepare": "lambda0.data.prepare", "train": "lambda0.training.runner",
+                "train-rollout": "lambda0.training.rollout",
                 "serve": "lambda0.inference.server", "doctor": "lambda0.runtime.doctor"}
     parser = argparse.ArgumentParser(prog="lambda0", description="Prepare data, train, serve, or inspect an environment.")
     parser.add_argument("command", choices=commands)

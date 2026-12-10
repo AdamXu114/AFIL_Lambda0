@@ -16,6 +16,8 @@ def compute_heterogeneous_loss(
     action_space_id: torch.Tensor,
     valid_mask: torch.Tensor | None = None,
     action_space_specs: Mapping[int, ActionSpaceSpec] | None = None,
+    *,
+    sample_weight: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Mean over valid scalar targets; blocks are diagnostics, not weights."""
     if predicted.shape != target.shape or predicted.ndim != 3:
@@ -41,6 +43,16 @@ def compute_heterogeneous_loss(
     sample_loss_sum = predicted.new_zeros((predicted.shape[0],))
     sample_weight_sum = predicted.new_zeros((predicted.shape[0],))
     metrics: dict[str, torch.Tensor] = {}
+    if sample_weight is not None:
+        if sample_weight.shape != sample_loss_sum.shape:
+            raise ValueError("sample_weight must have shape [B].")
+        sample_weight = sample_weight.detach().to(predicted)
+        if not torch.isfinite(sample_weight).all() or (sample_weight < 0).any():
+            raise ValueError("sample_weight must be finite and nonnegative.")
+        # Zero excluded targets before subtraction to keep them out of gradients.
+        valid_mask = valid_mask & (sample_weight[:, None, None] > 0)
+        predicted = predicted.masked_fill(~valid_mask, 0.0)
+        target = target.masked_fill(~valid_mask, 0.0)
     for space_id in sorted(present_ids):
         sample_indices = torch.nonzero(
             ids == space_id, as_tuple=False
@@ -79,11 +91,17 @@ def compute_heterogeneous_loss(
             )
 
     supervised = sample_weight_sum > 0
-    if not bool(supervised.all()):
+    required = torch.ones_like(supervised) if sample_weight is None else sample_weight > 0
+    if not bool(required.any()):
+        raise ValueError("At least one sample must have positive weight.")
+    if not bool((supervised | ~required).all()):
         missing = torch.nonzero(
-            ~supervised, as_tuple=False
+            required & ~supervised, as_tuple=False
         ).reshape(-1).tolist()
         raise ValueError(f"Samples without valid action supervision: {missing}.")
+    if sample_weight is not None:
+        sample_loss_sum = sample_loss_sum * sample_weight
+        sample_weight_sum = sample_weight_sum * sample_weight
     metrics["loss"] = sample_loss_sum.sum() / sample_weight_sum.sum()
     return metrics
 

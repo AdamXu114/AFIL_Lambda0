@@ -1,0 +1,10 @@
+{
+  "enabled": false,
+  "guidance": {
+    "mode": "adaptive_subtraction",
+    "alpha": 0.0,
+    "fixed_lambda": 0.0,
+    "eps": 1e-8,
+    "return_diagnostics": false
+  }
+}
